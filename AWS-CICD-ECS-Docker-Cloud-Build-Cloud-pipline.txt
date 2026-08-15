@@ -1,0 +1,1125 @@
+Implement this as a production-style Spring Boot + Docker + ECR + ECS Fargate + ALB + CodeBuild + CodePipeline + GitHub deployment
+1. Final architecture
+For a real project, I recommend this structure:
+                         GitHub
+                           |
+                           | Push
+                           v
+                    AWS CodePipeline
+                           |
+                           v
+                     AWS CodeBuild
+                           |
+                  Docker build + test
+                           |
+                           v
+                         ECR
+                           |
+                           | Docker image
+                           v
+        +------------------------------------------------+
+        |                     AWS VPC                    |
+        |                                                |
+Internet|--> Internet Gateway                            |
+        |       |                                        |
+        |       v                                        |
+        |  Public Subnet AZ-1       Public Subnet AZ-2   |
+        |       |                         |              |
+        |       +------ Application Load Balancer -------+
+        |                         |
+        |                         | HTTP :8080
+        |                         v
+        |  Private Subnet AZ-1   Private Subnet AZ-2    |
+        |       |                     |                 |
+        |       +---- ECS Fargate ----+                 |
+        |             Spring Boot                       |
+        |                                                   |
+        |          NAT Gateway --> Internet/ECR           |
+        +------------------------------------------------+
+		
+The important security principle is: Internet → ALB → ECS private subnet
+
+not: Internet → ECS directly
+Fargate tasks use awsvpc networking, so each task receives its own ENI and must be placed in subnets with security groups
+================================================================================================================================
+2. Deployment sequence
+We will create the AWS resources in this order:
+-------------------------------------------------------------
+| Step | AWS Service     | What we create                   |
+| ---- | --------------- | -------------------------------- |
+| 1    | VPC             | VPC, public/private subnets, NAT |
+| 2    | Security Groups | ALB SG + ECS SG                  |
+| 3    | ECR             | Docker image repository          |
+| 4    | IAM             | CodeBuild/ECS roles              |
+| 5    | ECS             | Cluster                          |
+| 6    | ALB             | Load balancer + target group     |
+| 7    | ECS             | Task definition                  |
+| 8    | ECS             | Service                          |
+| 9    | CodeBuild       | Docker build + push              |
+| 10   | CodePipeline    | GitHub → CodeBuild → ECS         |
+| 11   | CloudWatch      | Application logs                 |
+| 12   | Testing         | End-to-end deployment            |
+-------------------------------------------------------------
+===================================================================================================================================
+3. Step 1 — Create VPC
+Go to:
+AWS Console → VPC → Your VPCs → Create VPC
+AWS provides a console option to create a VPC together with subnets, route tables, Internet Gateway and NAT gateways.
+Choose:
+Resources to create:
+VPC and more
+i)Name:springboot-prod-vpc
+ii)IPv4 CIDR: 10.0.0.0/16
+iv)Availability Zones: 2
+v)Public subnets: 2
+vi)Private subnets: 2
+
+Example:
+VPC : 10.0.0.0/16
+
+AZ-1
+ ├── Public subnet
+ │   10.0.1.0/24
+ │
+ └── Private subnet
+     10.0.11.0/24
+
+AZ-2
+ ├── Public subnet
+ │   10.0.2.0/24
+ │
+ └── Private subnet
+     10.0.12.0/24
+
+NAT Gateway : For a production environment:
+NAT Gateway AZ-1
+NAT Gateway AZ-2
+
+For a learning/test environment, you can start with:
+
+NAT Gateway = 1
+Two NAT gateways provide better AZ-level resilience but increase cost.
+
+=============================================================================
+4. Understand the VPC routing
+This is very important for interviews.
+Public subnet route table :
+Destination       Target
+10.0.0.0/16       local
+0.0.0.0/0         Internet Gateway
+
+Therefore:
+Public subnet
+      |
+      v
+Internet Gateway
+      |
+   Internet
+   
+Private subnet route table
+Destination       Target
+10.0.0.0/16       local
+0.0.0.0/0         NAT Gateway
+
+Therefore:
+ECS Private subnet
+       |
+       v
+   NAT Gateway
+       |
+       v
+Internet Gateway
+       |
+       v
+   Internet
+   
+5. Step 2 — Create Security Groups
+Go to: EC2 → Security Groups → Create security group
+Create two security groups.
+SG-1: ALB Security Group
+Name: springboot-alb-sg
+
+INBOUND ROLE :
+HTTP Port: 80 Source: 0.0.0.0/0
+
+For HTTPS :
+HTTPS Port: 443 Source: 0.0.0.0/0
+
+Outbound: All traffic
+========================================================================================================================
+6. SG-2: ECS Security Group
+Name: springboot-ecs-sg
+
+Custom TCP
+Port: 8080
+Source: springboot-alb-sg
+
+Do not use: 8080 → 0.0.0.0/0 That would expose your Spring Boot container directly to the Internet.
+
+INSTEAD of 
+Internet
+   |
+   v
+ALB SG
+80/443
+   |
+   v
+ECS SG
+8080
+
+This SG-to-SG rule is an important production practice.
+=========================================================================================================================
+7. Step 3 — Create ECR repository
+Go to:
+AWS Console → ECR → Repositories → Create repository
+Repository name: springboot-app
+
+Choose : Private
+Create repository.
+
+You will get something similar to: 123456789012.dkr.ecr.ap-south-1.amazonaws.com/springboot-app
+
+Keep this URI. ECR will store your Docker images.
+===========================================================================================================================
+
+8. Step 4 — Prepare Spring Boot project
+Your GitHub repository should look something like:
+
+employee-management/
+│
+├── src/
+│
+├── pom.xml
+│
+├── Dockerfile
+│
+└── buildspec.yml
+
+Example:
+Spring Boot
+    |
+    v
+pom.xml
+    |
+    v
+Dockerfile
+    |
+    v
+Docker Image
+    |
+    v
+ECR
+    |
+    v
+ECS
+=========================================================================================
+=========================================================================================
+9. Dockerfile
+=========================================================================================
+For a typical Java 17 Spring Boot application:
+# ============================================================
+# Stage 1: Build the Spring Boot application
+# ============================================================
+
+# Use Maven 3.9.11 with Java 17 (Eclipse Temurin)
+# This image contains both Maven and JDK required to build the application.
+FROM maven:3.9.11-eclipse-temurin-17 AS build
+
+# Set the working directory inside the container
+WORKDIR /app
+
+# Copy only pom.xml first
+# This allows Docker to cache Maven dependencies.
+# If source code changes but pom.xml doesn't, Docker can reuse this layer.
+COPY pom.xml .
+
+# Download all Maven dependencies required by the project.
+# This improves build performance when the source code is copied later.
+RUN mvn dependency:go-offline
+
+# Copy the Spring Boot source code into the container
+COPY src ./src
+
+# Build the Spring Boot application
+# clean  -> removes previous build files
+# package -> compiles and packages the application into a JAR
+# -DskipTests -> skips test execution during Docker build
+RUN mvn clean package -DskipTests
+
+
+# ============================================================
+# Stage 2: Run the Spring Boot application
+# ============================================================
+
+# Use a lightweight Java 17 JRE image for running the application.
+# JDK/Maven are not required at runtime.
+FROM eclipse-temurin:17-jre
+
+# Set the working directory for the runtime container
+WORKDIR /app
+
+# Copy the generated JAR file from the build stage.
+# The multi-stage build keeps Maven and source code out of
+# the final runtime image, making it smaller.
+COPY --from=build /app/target/*.jar app.jar
+
+# Document that the Spring Boot application runs on port 8080
+EXPOSE 8080
+
+# Start the Spring Boot application when the container starts
+ENTRYPOINT ["java", "-jar", "app.jar"]
+
+Note : The important advantage is that the final image doesn't contain Maven,
+source code, or build dependencies—only the Java runtime and your application JAR.
+
+
+Your Spring Boot application should listen on: 8080
+
+===============================================================================================================
+10. Step 5 — Create IAM ECS execution role
+Go to: IAM → Roles → Create role
+
+Trusted entity: AWS service
+
+Use case : Elastic Container Service
+
+Select : Elastic Container Service Task
+
+Attach : AmazonECSTaskExecutionRolePolicy
+
+Role Name : ecsTaskExecutionRole
+
+This : This role allows ECS/Fargate to perform things such as pulling images from ECR and sending logs to CloudWatch.
+=================================================================================================================
+11. Step 6 — Create ECS Cluster
+
+Go to: ECS → Clusters → Create cluster
+Cluster name: springboot-prod-cluster
+
+Infrastructure :
+AWS Fargate
+
+Create cluster. AWS's current ECS workflow uses a cluster → task definition → service model for Fargate.
+================================================================================================================
+12. Step 7 — Create Target Group
+
+Go to: EC2 → Target Groups → Create target group
+
+Choose: Target type: IP addresses
+
+This is important for Fargate.
+Configure:
+Target group name: springboot-tg
+
+Protocol: HTTP
+
+Port: 8080
+
+VPC: springboot-prod-vpc
+
+Health check:
+Protocol: HTTP
+Path: /actuator/health
+Port: traffic-port
+
+If you don't have Actuator configured, temporarily use: /
+
+Better production setup: spring-boot-starter-actuator and management.endpoints.web.exposure.include=health,info
+
+===============================================================================================================
+13. Step 8 — Create Application Load Balancer
+
+Go to:
+EC2 → Load Balancers → Create Load Balancer
+
+Select: Application Load Balancer
+
+Name : springboot-alb
+
+schema : Internet-facing
+
+IP type : IPv4
+
+VPC : springboot-prod-vpc
+
+Select two public subnets:
+Public subnet AZ-1
+Public subnet AZ-2
+
+Security group: springboot-alb-sg
+
+Listener : HTTP : 80
+
+Default action : Forward to springboot-tg
+
+AWS's ALB listener configuration supports forwarding requests to a target group.
+===============================================================================================================
+14. Traffic now looks like this
+
+               Internet
+                   |
+                   | HTTP :80
+                   v
+          +----------------+
+          |      ALB       |
+          | Public Subnet  |
+          +----------------+
+                   |
+                   | HTTP :8080
+                   v
+          +----------------+
+          | ECS Fargate    |
+          | Private Subnet |
+          +----------------+
+                   |
+                   v
+          Spring Boot
+          port 8080
+		  
+==============================================================================================================
+15. Step 9 — Create ECS Task Definition
+
+Go to: ECS → Task Definitions → Create new task definition
+
+Use : 
+Family: springboot-task
+
+Launch type: Fargate
+
+Operating system: Linux
+
+Architecture: X86_64
+
+CPU: 0.5 vCPU
+
+Memory: 1 GB
+================================================================================================================
+16. Container configuration :
+Container Name: springboot-container
+
+Image : 123456789012.dkr.ecr.ap-south-1.amazonaws.com/springboot-app:latest
+
+port : 8080
+
+Protocol : TCP
+
+Essential: yes
+
+aws log configuration : awslogs
+
+Ex: 
+Log group: /ecs/springboot-app
+
+Region: ap-south-1
+
+Stream prefix:  ecs
+
+================================================================================================================
+17. Important distinction: Task Definition vs Service
+
+This is a common interview question.
+
+Task Definition
+
+Blueprint:
+Image
+CPU
+Memory
+Port
+Environment variables
+IAM role
+Logging
+
+ECS Service
+Maintains the running application:
+Desired count = 2
+        |
+        +---- Task 1
+        |
+        +---- Task 2
+================================================================================================================
+18. Step 10 — Create ECS Service
+
+Go to: ECS → Clusters → springboot-prod-cluster → Services → Create
+
+Select: 
+Task definition: springboot-task
+
+Service name: springboot-service
+
+compute : Fargate
+
+Desired task : 2
+
+For production, two tasks across two AZs gives better availability.
+
+===============================================================================================================
+19. ECS networking
+
+Select:
+VPC:
+springboot-prod-vpc
+
+subnet : 
+Private subnet AZ-1
+Private subnet AZ-2
+
+security group: springboot-ecs-sg
+
+Public IP: off
+
+We do not want : ECS task → Public Internet
+
+Internet
+    |
+    v
+   ALB
+    |
+    v
+Private ECS
+
+Note : For Fargate tasks in private subnets, outbound access to ECR can be provided through NAT, or you can use appropriate VPC endpoints for ECR.
+
+===================================================================================================================
+20. Connect ECS Service to ALB
+In ECS Service creation:
+Load balancing: Use load balancing
+
+Load balancer type: Application Load Balancer
+
+Load balancer: springboot-alb
+
+Listener: HTTP :80
+
+Target group: springboot-tg
+
+Container: springboot-container
+
+Container port: 8080                            => Create service.
+
+================================================================================================================
+21. First deployment without CodePipeline
+Before creating CI/CD, test ECS manually.
+
+This is an important Senior-level deployment approach.
+First make sure:
+Docker image
+      ↓
+ECR
+      ↓
+ECS Task
+      ↓
+ECS Service
+      ↓
+ALB
+      ↓
+Browser           ==> works. If this doesn't work, don't start troubleshooting CodePipeline yet.
+
+=================================================================================================================
+22. Step 11 — Create CodeBuild project
+
+Go to: AWS Console → CodeBuild → Build projects → Create build project
+
+Project name: springboot-build
+
+Source : CodePipeline
+
+Environment : Managed image
+
+oparating system : Amazon Linux
+
+Environment: linux
+
+Architecture : x86_64
+
+Runtime : Standard
+
+Enable : Privileged
+
+Why privileged mode?
+Because CodeBuild will execute:
+docker build
+docker push
+
+inside the CodeBuild environment.
+AWS's CodeBuild documentation describes buildspec as the YAML instructions used by CodeBuild, including build and post-build commands
+
+====================================================================================================================================
+
+23. buildspec.yml
+Put this in your GitHub root:
+version: 0.2
+
+phases:
+
+  pre_build:
+    commands:
+      - echo Logging in to Amazon ECR...
+      - aws --version
+      - docker --version
+
+      - ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+
+      - REPOSITORY_URI=$ACCOUNT_ID.dkr.ecr.$AWS_DEFAULT_REGION.amazonaws.com/springboot-app
+
+      - aws ecr get-login-password --region $AWS_DEFAULT_REGION | docker login --username AWS --password-stdin $REPOSITORY_URI
+
+      - COMMIT_HASH=$(echo $CODEBUILD_RESOLVED_SOURCE_VERSION | cut -c 1-7)
+
+      - IMAGE_TAG=${COMMIT_HASH:=latest}
+
+  build:
+    commands:
+
+      - echo Build started on `date`
+
+      - echo Building Docker image...
+
+      - docker build -t $REPOSITORY_URI:latest .
+
+      - docker tag $REPOSITORY_URI:latest $REPOSITORY_URI:$IMAGE_TAG
+
+  post_build:
+    commands:
+
+      - echo Build completed on `date`
+
+      - echo Pushing Docker image...
+
+      - docker push $REPOSITORY_URI:latest
+
+      - docker push $REPOSITORY_URI:$IMAGE_TAG
+
+      - echo Creating imagedefinitions.json
+
+      - printf '[{"name":"springboot-container","imageUri":"%s"}]' $REPOSITORY_URI:$IMAGE_TAG > imagedefinitions.json
+
+artifacts:
+  files:
+    - imagedefinitions.json
+	
+==========================================================================================================================
+24. What CodeBuild actually does
+When developer executes: git push origin main
+
+CodePipeline invokes CodeBuild.
+CodeBuild does:
+GitHub source
+      |
+      v
+CodeBuild
+      |
+      +--> Docker build
+      |
+      +--> Docker image
+      |
+      +--> Login to ECR
+      |
+      +--> docker push
+      |
+      v
+ECR
+
+Ex: springboot-app:abc1234
+
+==========================================================================================================================
+25. Step 12 — CodeBuild IAM permissions
+
+Go to: IAM → Roles
+
+Find: codebuild-springboot-build-service-role //The role needs permissions to push to ECR.
+
+For a lab setup you can attach: AmazonEC2ContainerRegistryPowerUser
+
+AWS's ECS CodePipeline tutorial specifically requires ECR permissions on the CodeBuild service role when the buildspec pushes images to ECR
+
+Production recommendation
+Don't blindly use broad permissions in production.
+
+Create a custom policy restricted to:
+ECR repository:
+springboot-app
+
+with only required actions such as:
+ecr:GetAuthorizationToken
+ecr:BatchCheckLayerAvailability
+ecr:CompleteLayerUpload
+ecr:InitiateLayerUpload
+ecr:PutImage
+ecr:UploadLayerPart
+
+=========================================================================================================================
+26. Step 13 — Create CodePipeline
+
+Go to: AWS Console → CodePipeline → Create pipeline
+
+Pipeline name: springboot-cicd-pipeline
+
+Pipeline type: v2
+
+service role : New service role
+
+Artifact store : Default
+
+CodePipeline uses an S3 artifact store for pipeline artifacts
+========================================================================================================================
+27. Source stage — GitHub
+
+Choose: Source provider: GitHub (via GitHub App)
+
+click : Connect to GitHub
+
+Authorize AWS Connector for GitHub.
+Select: Repository:
+your-springboot-repository
+
+Branch:
+main
+
+
+ex: 
+GitHub
+  |
+  +-- employee-management
+        |
+        +-- main
+AWS currently uses a GitHub App connection for this CodePipeline source integration.
+
+========================================================================================================================
+28. Build stage
+
+Select: 
+Build provider:
+AWS CodeBuild
+
+The flow becomes:
+project : springboot-build
+
+GitHub
+   |
+   v
+CodePipeline
+   |
+   v
+CodeBuild
+   |
+   v
+ECR
+
+=======================================================================================================================
+29. Deploy stage
+Deployment provider: Amazon ECS
+
+Region: ap-south-1
+
+Cluster: springboot-prod-cluster
+
+Service: springboot-service
+
+Input artifact: BuildArtifact
+
+Image definitions file: imagedefinitions.json
+
+AWS's standard ECS deployment flow uses this file to update the ECS service with the newly built image.
+
+========================================================================================================================
+30. Final CodePipeline
+Your pipeline should now look like:
+
+                 GitHub
+                    |
+                    | git push
+                    v
+            +---------------+
+            | CodePipeline  |
+            +---------------+
+                    |
+                    v
+            +---------------+
+            |   CodeBuild   |
+            |               |
+            | mvn/test      |
+            | docker build  |
+            | docker push   |
+            +---------------+
+                    |
+                    v
+                  ECR
+                    |
+                    | image
+                    v
+            +---------------+
+            |     ECS       |
+            |    Service    |
+            +---------------+
+                    |
+                    v
+              Fargate Task
+                    |
+                    v
+                  ALB
+                    |
+                    v
+                Internet
+======================================================================================================================
+
+31. What happens during a new deployment?
+
+Suppose you change: EmployeeService.java
+
+Develeper :
+git add .
+git commit -m "Update employee service"
+git push origin main
+
+Then: Stage 1 — GitHub
+
+New commit detected
+Stage 1 — GitHub
+New commit detected
+↓
+Stage 2 — CodePipeline
+Pipeline triggered
+↓
+Stage 3 — CodeBuild
+Download source
+mvn test
+docker build
+docker tag
+docker push
+↓
+Stage 4 — ECR
+
+New image: springboot-app:8a21f34
+↓
+Stage 5 — ECS
+
+CodePipeline reads: imagedefinitions.json
+
+and tells ECS:
+
+Use image:
+springboot-app:8a21f34
+↓
+ECS creates a new task.
+↓
+ALB health check succeeds.
+↓
+Old task is drained/stopped.
+
+This is the standard ECS rolling deployment flow.
+
+====================================================================================================================
+32. How ECS performs zero/minimal-downtime deployment
+
+Suppose:
+Desired count = 2
+
+Current:
+Task 1 → v1
+Task 2 → v1
+
+New deployment:
+Task 1 → v1
+Task 2 → v1
+Task 3 → v2
+
+ALB checks: /actuator/health
+
+When v2 becomes healthy:
+Task 1 → v1
+Task 2 → v1
+Task 3 → v2
+
+Eventually:
+Task 1 → v2
+Task 2 → v2
+
+Old tasks are terminated according to ECS deployment configuration.
+====================================================================================================================================
+33. CloudWatch logging
+Go to: CloudWatch → Log groups
+
+You should see: /ecs/springboot-app
+
+Inside: ECS Task
+   |
+   v
+awslogs
+   |
+   v
+CloudWatch
+
+Then when Spring Boot throws: NullPointerException
+
+or:
+
+Database connection failed
+you can inspect the logs from CloudWatch instead of SSHing into an ECS server.
+=================================================================================================================================
+34. Test the application
+
+Go to: EC2 → Load Balancers
+
+Select:springboot-alb
+
+Copy: DNS name
+
+It will look approximately like: springboot-alb-123456.ap-south-1.elb.amazonaws.com
+
+Open: http://springboot-alb-123456.ap-south-1.elb.amazonaws.com
+
+For an API: http://springboot-alb-123456.ap-south-1.elb.amazonaws.com/api/employees
+=================================================================================================================================
+35. Production HTTPS
+For production, don't leave:
+
+HTTP :80
+as the only endpoint.
+
+Use: Route 53
+     |
+     v
+app.example.com
+     |
+     v
+ALB :443
+     |
+     v
+ECS :8080
+
+Create an ACM certificate:
+
+AWS Certificate Manager
+        |
+        v
+app.example.com
+
+Attach it to: ALB HTTPS :443
+
+Then redirect: HTTP :80
+       |
+       v
+HTTPS :443
+==================================================================================================
+36. Recommended production VPC
+
+For your 10+ years Senior Software Engineer architecture discussion, I'd present it this way:
+
+                         Internet
+                            |
+                            v
+                    Route 53 / DNS
+                            |
+                            v
+                    ACM SSL Certificate
+                            |
+                            v
+              +-------------------------+
+              |   Application Load      |
+              |       Balancer          |
+              +-------------------------+
+                  /                 \
+                 /                   \
+                v                     v
+       Public Subnet AZ-1     Public Subnet AZ-2
+                |                     |
+                +----------+----------+
+                           |
+                           v
+              +-------------------------+
+              |     Private Subnets     |
+              |                         |
+              | ECS Fargate AZ-1        |
+              | ECS Fargate AZ-2        |
+              +-------------------------+
+                       |
+                 +-----+-----+
+                 |           |
+                 v           v
+              RDS         ECR
+           PostgreSQL       |
+                 |          |
+                 +----+-----+
+                      |
+                 NAT Gateway
+				 
+===============================================================================================================================
+Complete AWS console checklist
+Use this order while actually creating the environment:
+ Select AWS Region — e.g. ap-south-1
+ Create VPC 10.0.0.0/16
+ Create 2 public subnets
+ Create 2 private subnets
+ Create/attach Internet Gateway
+ Create NAT Gateway
+ Configure public route table
+ Configure private route table
+ Create ALB security group
+ Create ECS security group
+ Create ECR repository
+ Create ECS task execution IAM role
+ Create ECS cluster
+ Create target group
+ Create Application Load Balancer
+ Create ECS task definition
+ Create ECS service
+ Put ECS tasks in private subnets
+ Attach ECS service to ALB
+ Configure CloudWatch logs
+ Test ECS manually
+ Create CodeBuild project
+ Enable CodeBuild privileged mode
+ Give CodeBuild ECR permissions
+ Add Dockerfile
+ Add buildspec.yml
+ Create GitHub CodeConnection
+ Create CodePipeline
+ Configure GitHub source
+ Configure CodeBuild stage
+ Configure ECS deploy stage
+ Push code to GitHub
+ Verify CodePipeline
+ Verify ECR image
+ Verify ECS new task
+ Verify ALB target health
+ Verify application through ALB DNS
+ 
+===================================================================================================================================
+AWS Git hub set up : - 
+===================================================================================================================================
+AWS CodePipeline — GitHub connection
+
+Go to: AWS Console → CodePipeline → Create pipeline
+
+1. Pipeline settings
+Use:
+Pipeline name:
+springboot-cicd-pipeline
+
+Pipeline type:
+V2
+
+Execution mode:
+SUPERSEDED
+
+For the service role, select:
+New service role
+
+Click Next.
+2. Source stage
+
+Select:
+Source provider:
+GitHub (via GitHub App)
+
+You should see your existing connection.
+Select: Connection:
+your-existing-github-connection
+
+Then select:
+Repository: your-github-repository
+
+Branch: main
+
+For output artifact:
+
+CodePipeline default
+
+Then click Next.
+
+Your flow is now:
+
+GitHub
+   |
+   | Push to main
+   v
+CodePipeline
+3. Build stage
+
+Select:
+
+Build provider:
+AWS CodeBuild
+
+Then:
+
+Region:
+ap-south-1
+
+Select your CodeBuild project:
+
+springboot-build
+
+If you haven't created the CodeBuild project yet, don't create the pipeline further yet. Create CodeBuild first.
+
+The build stage will eventually do:
+
+GitHub
+   ↓
+CodePipeline
+   ↓
+CodeBuild
+   ↓
+Maven build
+   ↓
+Docker build
+   ↓
+Docker push
+   ↓
+ECR
+4. Deploy stage
+
+Choose:
+
+Deploy provider:
+Amazon ECS
+
+Then select:
+
+Cluster:
+springboot-prod-cluster
+
+
+Service:
+springboot-service
+
+For image definitions:
+
+imagedefinitions.json
+
+This connects the image produced by CodeBuild to your ECS service.
+
+Final pipeline:
+
+              GitHub
+                 |
+                 | Existing Connection
+                 v
+          +--------------+
+          | CodePipeline |
+          +--------------+
+                 |
+                 v
+          +--------------+
+          |  CodeBuild   |
+          +--------------+
+             |        |
+             |        |
+      Docker build   Maven
+             |
+             v
+            ECR
+             |
+             v
+          ECS Fargate
+             |
+             v
+            ALB
+             |
+             v
+          Internet
+
+Important: Since you
+
+=======================================================================================================================
